@@ -1,5 +1,7 @@
 # AgentTraceOps
 
+[![CI](https://github.com/bhargavivadlamani/TraceOps/actions/workflows/ci.yml/badge.svg)](https://github.com/bhargavivadlamani/TraceOps/actions/workflows/ci.yml)
+
 A Databricks lakehouse pipeline that ingests 1.19M AI agent traces from three models, parses tool-call behavior across two different message formats, and answers one question: **when agents have access to the right tools, do they actually use them?**
 
 The answer: **less than half the time — and all three models fail at nearly the same rate.**
@@ -26,6 +28,24 @@ I analyzed 1,189,416 agent execution traces from the Toucan-1.5M dataset across 
 
 Raw parquet files from Hugging Face and gated datasets from PatronusAI go through three layers before becoming dashboard-ready metrics.
 
+```mermaid
+flowchart LR
+    HF[("Hugging Face<br/>Toucan-1.5M parquet<br/>83 shards")] --> B
+    PA[("PatronusAI<br/>TRAIL (gated)")] --> B
+    subgraph UC["Unity Catalog · Delta Lake"]
+        B["Bronze<br/>raw + source/ingest_ts/run_id<br/>schema-enforced, idempotent"]
+        S["Silver<br/>multi-format JSON parsing<br/>incremental anti-join on (uuid, model_name)"]
+        Q["Quarantine<br/>unparseable records"]
+        G["Gold<br/>KPIs · complexity · failure patterns · DQ metrics"]
+        B --> S
+        S -.-> Q
+        S --> G
+    end
+    G --> D["AI/BI Dashboard"]
+    G --> A["SQL Alert<br/>zero-match rate > 50%"]
+    DQ["06_dq_checks<br/>11 checks across layers"] -.-> B & S & G
+```
+
 **Bronze** stores raw data exactly as it arrived — 1,189,416 Toucan rows across 83 parquet shards from three model subsets, plus 148 TRAIL annotation rows from two benchmark sources (GAIA and SWE-Bench). Each shard is tagged with a unique source label, ingestion timestamp, and run ID. The ingestion is idempotent: running a notebook twice doesn't create duplicates because it checks if each shard's source label already exists before writing.
 
 **Silver** parses the nested JSON in each trace. This required handling two distinct message formats: SFT traces store tool calls in a `tool_call` role with the tool name in the content field, while Kimi-K2 and Qwen3 traces store tool calls as `assistant` messages with a `function_call` object. The parser detects and extracts from both formats. A key challenge: actual tool names include an MCP server prefix (`lyrical-mcp-find_rhymes`) while target tools use short names (`find_rhymes`). I used `endsWith` matching to bridge this gap. Silver processing is incremental — it tracks which `(uuid, model_name)` pairs are already processed and only transforms new Bronze rows.
@@ -50,7 +70,7 @@ At the bottom, a data quality summary table showing all checks passing across 1.
 
 ![Dashboard](screenshots/dashboard.png)
 
-Dashboard LiveLink:https://dbc-7b106152-caf3.cloud.databricks.com/dashboardsv3/01f12c8b17341254a7994a4784ab5726/published/pages/3c98e78c?o=1352785079224954
+The dashboard definition is versioned in [`AgentTraceOps Dashboard.lvdash.json`](AgentTraceOps%20Dashboard.lvdash.json) and can be imported into any Databricks workspace.
 
 ## Engineering Decisions
 
@@ -100,6 +120,18 @@ AgentTraceOps/
   04_silver_toucan.py               Multi-format parsing, match rates (incremental)
   05_gold_kpis.py                   Aggregates into KPI, complexity, failure, DQ tables
   06_dq_checks.py                   11 automated checks across all layers
+
+src/traceops/silver.py              Silver transform logic (imported by 04_silver_toucan)
+tests/test_silver.py                Unit tests on a local SparkSession
+```
+
+## Tests & CI
+
+The Silver transform — the part of the pipeline with the most logic — lives in `src/traceops/silver.py` as pure DataFrame functions, so it runs the same in the notebook and in tests. Unit tests cover both message formats, MCP-prefix matching, partial matches, zero-tool traces and quarantine routing. GitHub Actions runs `ruff` and `pytest` (local Spark, Java 17) on every push and pull request.
+
+```bash
+pip install -r requirements-dev.txt   # needs Java 17 for local Spark
+pytest -v
 ```
 
 ## Data Sources
@@ -124,6 +156,18 @@ AgentTraceOps/
 
 Things I'd add with more time: Delta MERGE for true upsert logic instead of append-based incremental loading. Table partitioning by `model_name` for query performance at scale. Delta Live Tables with built-in expectations for declarative DQ. Streaming ingestion via Auto Loader for real-time trace processing. TRAIL Silver/Gold transforms for error categorization and failure taxonomy enrichment. Slack webhook integration for real-time alert delivery. Loading the remaining Toucan OSS subset to reach the full 1.6M+ rows.
 
+## My Contributions
+
+Built with [Rajesh Daggupati](https://github.com/rajeshd101). My part:
+
+- Designed the medallion layout and Unity Catalog schemas (`01_create_schemas`)
+- Wrote the Bronze ingestion notebooks: schema enforcement, idempotent per-shard loading, backfill and scale-out to 1.19M rows across three model subsets, plus TRAIL ingestion (`02`–`02e`)
+- Wrote the Silver parser: multi-format tool-call extraction, MCP-prefix matching, the `(uuid, model_name)` composite key and incremental processing, quarantine (`04`, `04b`)
+- Built the Gold KPI tables and the 11 data quality checks (`05`, `06`)
+- Wrote the analysis and documentation
+
+Rajesh built the AI/BI dashboard definition and deployed the pipeline as a Databricks Workflow.
+
 ## Stack
 
-Databricks · Unity Catalog · Delta Lake · PySpark · Databricks Workflows · Databricks SQL Alerts · Databricks AI/BI Dashboard
+Databricks · Unity Catalog · Delta Lake · PySpark · Databricks Workflows · Databricks SQL Alerts · Databricks AI/BI Dashboard · pytest · GitHub Actions
